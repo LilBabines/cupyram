@@ -44,6 +44,9 @@ FUSED_KERNEL = True
 
 class CuPyRAM:
 
+    # Features added in this fork (lets calling scripts check what the installed package supports)
+    FORK_FEATURES = ("tl_line_without_grids", "per_ray_c0", "c_grid")
+
     _np_default = 8
     _dzf = 0.1
     _ndr_default = 1
@@ -291,7 +294,7 @@ class CuPyRAM:
 
         nr = int(numpy.round(self._rmax / self._dr)) - 1
 
-        pbar = tqdm(total=nr, desc=f"Running Batch {self._id}", unit="step", mininterval=1.0)
+        pbar = tqdm(total=nr, desc=f"Running Batch {self._id}", unit="step", mininterval=1.0, leave=False)
 
         for rn in range(nr):
 
@@ -302,9 +305,10 @@ class CuPyRAM:
 
             self.r = (rn + 2) * self._dr
 
-            # Only compute output if grids are enabled
-            if self._compute_grids:
-                self.mdr_gpu, self.tlc_gpu = self._outpt()
+            # TL Line / CP Line must be written at every output step, grids or not.
+            # With compute_grids=False the grid arrays are allocated with nvz=1, so the
+            # kernel's grid loop only writes one dummy row (same behaviour as <= 0.2.0).
+            self.mdr_gpu, self.tlc_gpu = self._outpt()
 
             # Sync every N steps (e.g., 50 or 100).
             # This makes the progress bar accurate with <0.1% overhead.
@@ -471,9 +475,14 @@ class CuPyRAM:
 
         # Compute per-ray c0 values (always batched now)
         if 'c0' in kwargs:
-            # If c0 provided, use it for all rays
-            self._c0 = kwargs['c0']
-            self._c0_array = numpy.full(self._batch_size, kwargs['c0'])
+            # c0 provided: either one scalar used for all rays, or one value per ray
+            # (array of length batch_size). The per-ray form lets a caller keep each ray's
+            # own reference sound speed while changing the profiles it passes
+            # (e.g. sound speed profiles truncated in depth).
+            self._c0_array = numpy.array(
+                numpy.broadcast_to(numpy.asarray(kwargs['c0'], dtype=numpy.float64), (self._batch_size,))
+            )
+            self._c0 = float(numpy.mean(self._c0_array))
         else:
             # Compute per-ray c0 from each ray's profile (filter NaN padding)
             # Ensures perfect numerical agreement with CPU
@@ -487,7 +496,12 @@ class CuPyRAM:
 
         # Use maximum frequency for grid resolution (conservative for all frequencies)
         max_freq = numpy.max(self._freqs)
-        self._lambda = self._c0 / max_freq
+        # self._lambda only sizes the grid shared by the whole batch: thickness of the absorbing
+        # layer (lyrw * lambda) and therefore zmax and nz. By default it comes from the batch-mean
+        # c0, so a ray's grid depends (slightly) on which other rays share its batch.
+        # 'c_grid' fixes that sound speed, making the grid independent of batch composition.
+        c_grid = kwargs.get('c_grid', None)
+        self._lambda = (self._c0 if c_grid is None else float(c_grid)) / max_freq
 
         # dr and dz based on 1500m/s for sensible output steps, using max frequency
         self._dr = kwargs.get('dr', self._np * 1500 / max_freq)
@@ -698,9 +712,8 @@ class CuPyRAM:
         self.profl()
         self.selfs()  # Initialize acoustic field on GPU
         
-        # Only compute output if grids are enabled
-        if self._compute_grids:
-            self.mdr_gpu, self.tlc_gpu = self._outpt()
+        # First output (r = dr): always needed for TL Line / CP Line, see run()
+        self.mdr_gpu, self.tlc_gpu = self._outpt()
 
         # Compute Padé coefficients per (env, freq) pair
         with nvtx.annotate("compute_pade_batch", color="purple"):
@@ -935,7 +948,12 @@ class CuPyRAM:
             
             # Broadcast f3 [N_env] for output [N_calc]
             # f3 is [Nz+2, N_env], need to repeat for N_calc
-            f3_expanded = cupy.repeat(self.f3, self._n_freq, axis=1)  # [Nz+2, N_calc]
+            # Single frequency: N_calc == N_env, no copy needed (cupy.repeat would
+            # allocate and copy a full [Nz+2, N_env] array at every range step)
+            if self._n_freq == 1:
+                f3_expanded = self.f3
+            else:
+                f3_expanded = cupy.repeat(self.f3, self._n_freq, axis=1)  # [Nz+2, N_calc]
             
             # Output arrays are already CuPy (allocated in setup)
             # Pass GPU counters to avoid D2H transfers every iteration
