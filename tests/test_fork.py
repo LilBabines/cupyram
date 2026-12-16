@@ -8,6 +8,9 @@ Fork tests: what this fork changes on top of CuPyRAM 0.3.0
    zmax, nz). With it, the result of a ray no longer depends on which other rays share its batch.
 4. Stopping the calculation at a shorter rmax does not change the values before that range
    (property used to group rays by length).
+5. zr_list gives the TL at several receiver depths from ONE propagation ('TL Lines'), with the
+   formula of 'TL Line'. On depths that are grid points it equals the rows of 'TL Grid', without
+   allocating the grid.
 
 All environments are small (range-dependent sound speed, bathymetry and seabed), so the whole
 file runs in a few seconds on a GPU.
@@ -48,11 +51,11 @@ def _env(kind):
                 attn=np.full((1, 2), attn), rbzb=rbzb)
 
 
-def _run(kinds, rmax=RMAX, **kwargs):
+def _run(kinds, rmax=RMAX, zr=ZR, **kwargs):
     """Run CuPyRAM on the listed environments. Returns (TL Line as [n_rays, n_ranges], model, result)."""
     envs = [_env(k) for k in kinds]
     lists = {key: [e[key].copy() for e in envs] for key in envs[0]}
-    model = CuPyRAM(FREQ, ZS, ZR,
+    model = CuPyRAM(FREQ, ZS, zr,
                     lists['z_ss'], lists['rp_ss'], lists['cw'],
                     lists['z_sb'], lists['rp_sb'],
                     lists['cb'], lists['rhob'], lists['attn'], lists['rbzb'],
@@ -145,3 +148,60 @@ def test_shorter_rmax_does_not_change_values():
     assert np.array_equal(tl_short, tl_long[:, :n]), \
         f"Values change with rmax (max {np.abs(tl_short - tl_long[:, :n]).max():.3e} dB)"
     print(f"✓ rmax = 1200 m gives the first {n} values of rmax = {RMAX:.0f} m, bit for bit")
+
+
+def test_tl_lines_at_several_receiver_depths():
+    """zr_list: one run gives, for each depth, the TL line of a run made with zr = that depth."""
+    kinds = [0, 1, 2]
+    depths = [5.0, 20.0, 37.5]
+    tl_line, _, res = _run(kinds, compute_grids=False, c_grid=C_GRID, zr_list=depths)
+    lines = np.asarray(res['TL Lines'])
+
+    assert lines.shape == (len(kinds), len(depths), tl_line.shape[1])
+    assert np.array_equal(res['Receiver Depths'], depths)
+    assert not np.all(lines == 0)
+
+    for k, depth in enumerate(depths):
+        tl_single, _, _ = _run(kinds, zr=depth, compute_grids=False, c_grid=C_GRID)
+        max_diff = np.max(np.abs(lines[:, k, :] - tl_single))
+        assert max_diff < 1e-9, f"Depth {depth} m: TL Lines differs from a run with zr={depth} by {max_diff:.3e} dB"
+        if depth == ZR:
+            assert np.max(np.abs(lines[:, k, :] - tl_line)) < 1e-9, "TL Lines at zr differs from TL Line"
+    # The lines of different depths must be different, otherwise the test proves nothing
+    assert np.max(np.abs(lines[:, 0, :] - lines[:, 1, :])) > 1.0
+    print(f"✓ TL Lines: {len(depths)} depths from one run match {len(depths)} separate runs (< 1e-9 dB)")
+
+
+def test_tl_lines_do_not_change_tl_line():
+    """Asking for extra depths must not change 'TL Line'; without zr_list, 'TL Lines' is None."""
+    tl_plain, _, res_plain = _run([0, 1, 2], compute_grids=False, c_grid=C_GRID)
+    tl_multi, _, _ = _run([0, 1, 2], compute_grids=False, c_grid=C_GRID, zr_list=[5.0, 37.5])
+    assert res_plain['TL Lines'] is None
+    assert np.array_equal(tl_plain, tl_multi)
+    print("✓ TL Line unchanged by zr_list")
+
+
+def test_tl_lines_match_tl_grid_on_grid_depths():
+    """On depths that are grid points, 'TL Lines' gives the rows of 'TL Grid'."""
+    dz = 2.0
+    depths = [10.0, 20.0, 40.0]
+    _, _, res = _run([0, 1, 2], compute_grids=True, c_grid=C_GRID, dz=dz, zmplt=60.0, zr_list=depths)
+    lines = np.asarray(res['TL Lines'])            # [rays, depths, ranges]
+    grid = np.asarray(res['TL Grid'])              # [rays, grid depths, ranges]
+    grid_depths = np.asarray(res['Depths'])
+
+    for k, depth in enumerate(depths):
+        row = int(np.argmin(np.abs(grid_depths - depth)))
+        assert grid_depths[row] == depth, "the chosen depth is not a grid depth"
+        max_diff = np.max(np.abs(lines[:, k, :] - grid[:, row, :]))
+        assert max_diff < 1e-9, f"Depth {depth} m: TL Lines differs from TL Grid by {max_diff:.3e} dB"
+    print(f"✓ TL Lines equals the TL Grid rows at {depths} m (< 1e-9 dB)")
+
+
+def test_tl_lines_single_ray_shape_and_bounds():
+    """Single ray: 'TL Lines' is [n_depths, n_ranges]. A depth outside the profile is refused."""
+    _, _, res = _run([1], compute_grids=False, zr_list=[5.0, 20.0])
+    assert np.asarray(res['TL Lines']).shape == (2, len(res['Ranges']))
+    with pytest.raises(ValueError):
+        _run([1], compute_grids=False, zr_list=[5.0, 500.0])
+    print("✓ Single ray shape and depth check")

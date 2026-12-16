@@ -10,7 +10,8 @@ import math
 
 @cuda.jit
 def outpt_kernel(r, mdr_in, ndr, ndz, tlc_in, f3, u, _dir, ir,
-                 tll, tlg, cpl, cpg, mdr_out, tlc_out, batch_size, nvz):
+                 tll, tlg, cpl, cpg, mdr_out, tlc_out, batch_size, nvz,
+                 zr_ir, zr_dir, tll_multi, n_zr):
     """
     CUDA kernel for computing transmission loss output.
     Arrays: [Nz+2, Batch] for coalesced memory access.
@@ -51,6 +52,15 @@ def outpt_kernel(r, mdr_in, ndr, ndz, tlc_in, f3, u, _dir, ir,
             cpg = u[j, b] * f3[j, b]
             abs_cpg = abs(cpg)
             tlg[b, i, tlc] = -20.0 * math.log10(abs_cpg + eps) + temp
+
+        # Transmission loss at the extra receiver depths (zr_list), same formula as the TL line:
+        # complex pressure interpolated between the two grid points around each depth
+        for k in range(n_zr):
+            ik = zr_ir[k]
+            dk = zr_dir[k]
+            cpk = (1.0 - dk) * f3[ik, b] * u[ik, b] + \
+                  dk * f3[ik + 1, b] * u[ik + 1, b]
+            tll_multi[b, k, tlc] = -20.0 * math.log10(abs(cpk) + eps) + temp
     
     # Write counters (only first thread updates shared values)
     if b == 0:
@@ -59,7 +69,7 @@ def outpt_kernel(r, mdr_in, ndr, ndz, tlc_in, f3, u, _dir, ir,
 
 
 def outpt_cuda(r, mdr, ndr, ndz, tlc, f3, u, _dir, ir, tll, tlg, cpl, cpg, batch_size=1, 
-               mdr_gpu=None, tlc_gpu=None):
+               mdr_gpu=None, tlc_gpu=None, zr_ir=None, zr_dir=None, tll_multi=None, n_zr=0):
     """
     GPU-accelerated output computation using CUDA.
     
@@ -79,6 +89,13 @@ def outpt_cuda(r, mdr, ndr, ndz, tlc, f3, u, _dir, ir, tll, tlg, cpl, cpg, batch
     if tlc_gpu is None:
         tlc_gpu = cupy.array([tlc], dtype=cupy.int32)
     
+    # Extra receiver depths: dummy one-row arrays when none are requested (n_zr = 0)
+    if tll_multi is None:
+        n_zr = 0
+        zr_ir = cupy.zeros(1, dtype=cupy.int64)
+        zr_dir = cupy.zeros(1, dtype=cupy.float64)
+        tll_multi = cupy.zeros((tll.shape[0], 1, tll.shape[1]), dtype=cupy.float64)
+
     # Output arrays for updated counters
     mdr_out = cupy.zeros(1, dtype=cupy.int32)
     tlc_out = cupy.zeros(1, dtype=cupy.int32)
@@ -89,7 +106,8 @@ def outpt_cuda(r, mdr, ndr, ndz, tlc, f3, u, _dir, ir, tll, tlg, cpl, cpg, batch
     
     outpt_kernel[blocks_per_grid, threads_per_block](
         r, int(mdr_gpu[0]), ndr, ndz, int(tlc_gpu[0]), f3, u, _dir, ir,
-        tll, tlg, cpl, cpg, mdr_out, tlc_out, batch_size, nvz
+        tll, tlg, cpl, cpg, mdr_out, tlc_out, batch_size, nvz,
+        zr_ir, zr_dir, tll_multi, n_zr
     )
     
     # Return GPU arrays (no D2H transfer!)

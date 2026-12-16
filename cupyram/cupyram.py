@@ -45,7 +45,7 @@ FUSED_KERNEL = True
 class CuPyRAM:
 
     # Features added in this fork (lets calling scripts check what the installed package supports)
-    FORK_FEATURES = ("tl_line_without_grids", "per_ray_c0", "c_grid")
+    FORK_FEATURES = ("tl_line_without_grids", "per_ray_c0", "c_grid", "multi_zr")
 
     _np_default = 8
     _dzf = 0.1
@@ -257,6 +257,15 @@ class CuPyRAM:
             print(f"  N_env={self._n_env}, N_freq={self._n_freq}, N_calc={self._total_batch}")
         
         self._zs, self._zr = zs, zr
+
+        # Optional extra receiver depths (zr_list): 'TL Lines' then holds one TL line per depth,
+        # all taken from the same propagation (same formula as 'TL Line' at zr). This gives the
+        # TL at chosen depths without the memory cost of the full TL Grid.
+        zr_list = kwargs.get('zr_list', None)
+        if zr_list is None:
+            self._zr_list = numpy.zeros(0, dtype=numpy.float64)
+        else:
+            self._zr_list = numpy.atleast_1d(numpy.asarray(zr_list, dtype=numpy.float64)).copy()
         
         # Normalize all inputs to batched numpy arrays [batch_size, ...]
         # Provides backward compatibility with PyRAM API (single arrays → auto-batched)
@@ -326,6 +335,7 @@ class CuPyRAM:
         # Convert output arrays from GPU (CuPy) to CPU (NumPy) for return
         self.tll = cupy.asnumpy(self.tll)
         self.cpl = cupy.asnumpy(self.cpl)
+        self.tll_multi = cupy.asnumpy(self.tll_multi)
         
         # Only transfer grid outputs if they were computed
         if self._compute_grids:
@@ -371,12 +381,28 @@ class CuPyRAM:
                 self.tlg = self.tlg[0, :, :, :]
                 self.cpg = self.cpg[:, 0, :, :]
 
+        # TL lines at the extra receiver depths: [N_calc, n_zr, nvr] -> [N_env, N_freq, n_zr, nvr],
+        # then the same squeezing rules as 'TL Line'. None when zr_list was not given.
+        n_zr = len(self._zr_list)
+        if n_zr == 0:
+            tl_lines = None
+        else:
+            tl_lines = self.tll_multi.reshape(self._n_env, self._n_freq, n_zr, -1)
+            if self._n_freq == 1 and self._n_env == 1:
+                tl_lines = tl_lines[0, 0]
+            elif self._n_freq == 1:
+                tl_lines = tl_lines[:, 0]
+            elif self._n_env == 1:
+                tl_lines = tl_lines[0]
+
         results = {'ID': self._id,
                    'Proc Time': self.proc_time,
                    'Ranges': self.vr,
                    'Depths': self.vz,
                    'TL Grid': self.tlg,
                    'TL Line': self.tll,
+                   'TL Lines': tl_lines,
+                   'Receiver Depths': self._zr_list.copy(),
                    'CP Grid': self.cpg,
                    'CP Line': self.cpl,
                    'c0': self._c0}
@@ -418,6 +444,9 @@ class CuPyRAM:
                 raise ValueError(f'Ray {b}: Source depth {self._zs}m outside range [{z_ss_b[0]}, {z_ss_b[-1]}]m')
             if not (z_ss_b[0] <= self._zr <= z_ss_b[-1]):
                 raise ValueError(f'Ray {b}: Receiver depth {self._zr}m outside range [{z_ss_b[0]}, {z_ss_b[-1]}]m')
+            for zr_extra in self._zr_list:
+                if not (z_ss_b[0] <= zr_extra <= z_ss_b[-1]):
+                    raise ValueError(f'Ray {b}: Receiver depth {zr_extra}m (zr_list) outside range [{z_ss_b[0]}, {z_ss_b[-1]}]m')
             
             # Check water SSP dimensions (using valid portions only)
             num_depths_w = z_ss_b.size
@@ -589,6 +618,10 @@ class CuPyRAM:
         ri = self._zr / self._dz
         self.ir = int(numpy.floor(ri))  # Receiver depth index
         self.dir = ri - self.ir  # Offset
+        # Extra receiver depths (zr_list): grid index and offset of each, same rule as zr
+        ri_list = self._zr_list / self._dz
+        self._zr_ir = numpy.floor(ri_list).astype(numpy.int64)
+        self._zr_dir = ri_list - self._zr_ir
         
         # Adjust seabed depths relative to deepest water profile point (per-ray)
         for i in range(self._batch_size):
@@ -699,6 +732,12 @@ class CuPyRAM:
         self.tlg = cupy.zeros([self._total_batch, nvz_alloc, nvr], dtype=numpy.float64)
         self.cpl = cupy.zeros([self._total_batch, nvr], dtype=numpy.complex128)
         self.cpg = cupy.zeros([self._total_batch, nvz_alloc, nvr], dtype=numpy.complex128)
+        # TL lines at the extra receiver depths [N_calc, n_zr, nvr]. At least one row is allocated
+        # so that the output kernel always receives valid arrays (it loops over n_zr rows only).
+        n_zr = len(self._zr_list)
+        self.tll_multi = cupy.zeros([self._total_batch, max(n_zr, 1), nvr], dtype=numpy.float64)
+        self._zr_ir_gpu = cupy.asarray(self._zr_ir if n_zr else numpy.zeros(1, dtype=numpy.int64))
+        self._zr_dir_gpu = cupy.asarray(self._zr_dir if n_zr else numpy.zeros(1, dtype=numpy.float64))
         
         self.tlc_gpu = cupy.array([-1], dtype=cupy.int32)  # TL output range counter (on GPU)
         self.tlc = -1  # Host copy for compatibility
@@ -962,7 +1001,9 @@ class CuPyRAM:
                 f3_expanded, u_device, self.dir, self.ir,
                 self.tll, self.tlg, self.cpl, self.cpg,
                 batch_size=self._total_batch,
-                mdr_gpu=self.mdr_gpu, tlc_gpu=self.tlc_gpu
+                mdr_gpu=self.mdr_gpu, tlc_gpu=self.tlc_gpu,
+                zr_ir=self._zr_ir_gpu, zr_dir=self._zr_dir_gpu,
+                tll_multi=self.tll_multi, n_zr=len(self._zr_list)
             )
         return mdr_gpu, tlc_gpu
 
